@@ -2,6 +2,7 @@
 // stats, recent form, head-to-head history and rest. Everything is expressed as a
 // point spread from the home team's perspective, then converted to a win probability.
 
+// Model configuration: rating scale, update speed, and scoring baseline.
 const START_ELO = 1500;
 const K = 20;
 const HOME_ELO = 50; // ~2 points of home-field advantage
@@ -9,6 +10,7 @@ const ELO_PER_POINT = 25; // ~25 Elo points per point of spread
 const SEASON_REGRESSION = 1 / 3; // pull ratings toward the mean each new season
 const LEAGUE_AVG_PPG = 22.5;
 
+// Convert statistical advantages into predicted points. Caps limit selected factors.
 const WEIGHTS = {
   seasonMargin: 0.2, // pts of spread per pt of avg-margin difference
   form: 0.08, // last-4-games margin difference
@@ -43,12 +45,22 @@ const INJURY_SCALE = 1; // multiplier on the heuristic injury-impact points (see
 const BOX_WINDOW = 10; // most recent games with box scores used for matchup factors
 const BOX_PRIOR = 3; // pseudo-games of league average mixed into each team's averages
 
+// Shared numerical and matchup-key helpers. Empty averages default to zero.
 const avg = (xs) => (xs.length ? xs.reduce((a, b) => a + b, 0) / xs.length : 0);
 const clamp = (x, lo, hi) => Math.max(lo, Math.min(hi, x));
 const pairKey = (a, b) => (a < b ? `${a}|${b}` : `${b}|${a}`);
 const round1 = (x) => Math.round(x * 10) / 10;
 
+/**
+ * Maintains historical team ratings and generates explainable NFL game predictions.
+ * Positive predicted spreads favor the home team.
+ */
 class Model {
+  /**
+   * Initialize team state and replay completed games in the supplied order.
+   * @param {Object[]} games - Game records, expected in chronological order.
+   * @param {Object[]} teams - Team records containing unique IDs.
+   */
   constructor(games, teams) {
     this.teams = new Map(teams.map((t) => [t.id, t]));
     this.elo = new Map(teams.map((t) => [t.id, START_ELO]));
@@ -58,6 +70,7 @@ class Model {
     this.pre = new Map(); // gameId -> pre-game prediction (backtest)
     this.firstSeason = games.length ? games[0].season : null;
 
+    // Use the first season to build history before recording backtest predictions.
     for (const g of games) {
       if (!g.completed) continue;
       this._rollSeason(g.season);
@@ -69,6 +82,7 @@ class Model {
     }
   }
 
+  /** Regress existing ratings one-third toward 1500 when a new season begins. */
   _rollSeason(season) {
     if (this.season !== null && season > this.season) {
       for (const [id, r] of this.elo) this.elo.set(id, r + (START_ELO - r) * SEASON_REGRESSION);
@@ -76,20 +90,27 @@ class Model {
     if (this.season === null || season > this.season) this.season = season;
   }
 
+  /**
+   * Update ratings and historical records using a completed game.
+   * @param {Object} g - Completed game with scores and optional box scores.
+   */
   _apply(g) {
     const margin = g.homeScore - g.awayScore;
     const eh = this.elo.get(g.homeId);
     const ea = this.elo.get(g.awayId);
     const diff = eh + (g.neutral ? 0 : HOME_ELO) - ea;
+    // Standard Elo expected outcome; neutral venues receive no home advantage.
     const expHome = 1 / (1 + 10 ** (-diff / 400));
     const actual = margin > 0 ? 1 : margin < 0 ? 0 : 0.5;
     // Margin-of-victory multiplier damps blowouts by heavy favourites.
     const winnerDiff = margin >= 0 ? diff : -diff;
     const mov = Math.log(Math.abs(margin) + 1) * (2.2 / (winnerDiff * 0.001 + 2.2));
+    // Reward results that exceed expectations and transfer rating points between teams.
     const delta = K * mov * (actual - expHome);
     this.elo.set(g.homeId, eh + delta);
     this.elo.set(g.awayId, ea - delta);
 
+    // Retain box-score data only when both teams have statistics available.
     const hb = g.box?.[g.homeId] ?? null;
     const ab = g.box?.[g.awayId] ?? null;
     const both = hb && ab;
@@ -101,6 +122,7 @@ class Model {
     this.h2h.get(key).push(g);
   }
 
+  /** Retrieve a team rating, including virtual offseason regression if needed. */
   _elo(id, season) {
     const r = this.elo.get(id) ?? START_ELO;
     // A game in a not-yet-started season: apply the offseason regression virtually.
@@ -108,11 +130,16 @@ class Model {
   }
 
   // Averages over a list of history entries that have box scores.
+  /**
+   * @param {Object[]} entries - Team history records.
+   * @returns {Object|null} Aggregated box-score metrics, or null without usable data.
+   */
   _profile(entries) {
     const b = entries.filter((x) => x.st);
     const n = b.length;
     if (!n) return null;
     const a = (f) => avg(b.map(f));
+    // Aggregate third-down attempts so conversion percentage is attempt-weighted.
     const thirdAtt = b.reduce((s, x) => s + x.st.thirdAtt, 0);
     return {
       n,
@@ -134,6 +161,12 @@ class Model {
     };
   }
 
+  /**
+   * Summarize a team for display, using season totals and recent results.
+   * @param {string} id - Team identifier.
+   * @param {number} season - Requested season.
+   * @returns {Object} Team record, scoring, efficiency, and rating metrics.
+   */
   teamStats(id, season) {
     const all = this.history.get(id) ?? [];
     const games = all.filter((x) => x.season === season);
@@ -141,6 +174,7 @@ class Model {
     const wins = games.filter((x) => x.pf > x.pa).length;
     const losses = games.filter((x) => x.pf < x.pa).length;
     const ties = n - wins - losses;
+    // Recent results may include games from the previous season.
     const last = all.slice(-5);
     const p = this._profile(games); // season-to-date box-score stats
     const r1 = (v) => (v == null ? null : round1(v));
@@ -173,6 +207,10 @@ class Model {
   }
 
   // League-average profile and per-team shrunk profile (rolling window across seasons).
+  /**
+   * Blend rolling team averages with a league-wide prior to reduce small-sample noise.
+   * @returns {Object|null} Profile lookup and minimum-data check.
+   */
   _shrunkProfiles() {
     const raw = new Map();
     for (const [tid, h] of this.history) raw.set(tid, this._profile(h.filter((x) => x.st).slice(-BOX_WINDOW)));
@@ -181,6 +219,7 @@ class Model {
     const keys = ["yardsOff", "yardsDef", "yppOff", "yppDef", "possMin", "sacksDef", "sacksAllowed", "intsDef", "intsThrown", "toMargin"];
     const lg = Object.fromEntries(keys.map((k) => [k, avg(all.map((p) => p[k]))]));
     lg.toMargin = 0;
+    // Treat the league average as BOX_PRIOR additional observations for each team.
     const shrunk = (tid) => {
       const p = raw.get(tid);
       const n = p?.n ?? 0;
@@ -190,6 +229,11 @@ class Model {
   }
 
   // Predict a game (a record with homeId, awayId, season, date, neutral) from current state.
+  /**
+   * Estimate a game outcome using the model state available at prediction time.
+   * @param {Object} g - Matchup record with team IDs, season, date, and optional odds/injuries.
+   * @returns {Object} Winner, probabilities (percent), score, spread, and contributing factors.
+   */
   predict(g) {
     const { homeId, awayId, season, date } = g;
     const hAll = this.history.get(homeId) ?? [];
@@ -197,6 +241,7 @@ class Model {
     const hSeason = hAll.filter((x) => x.season === season);
     const aSeason = aAll.filter((x) => x.season === season);
 
+    // Store rounded point contributions and explanations for the frontend.
     const factors = [];
     const add = (key, label, points, detail) => factors.push({ key, label, points: round1(points), detail });
 
@@ -210,6 +255,7 @@ class Model {
     // 2. Current-season scoring margin (only once both teams have a few games)
     const mH = hSeason.length ? avg(hSeason.map((x) => x.pf - x.pa)) : 0;
     const mA = aSeason.length ? avg(aSeason.map((x) => x.pf - x.pa)) : 0;
+    // Gradually increase trust in season margins until both teams have eight games.
     const trust = Math.min(hSeason.length, aSeason.length, 8) / 8;
     add(
       "season",
@@ -245,6 +291,7 @@ class Model {
     );
 
     // 5. Rest (days since each team's last game)
+    // Bound rest estimates to 3–14 days; use seven days without prior history.
     const rest = (all) => {
       const prev = [...all].reverse().find((x) => x.date < date);
       return prev ? clamp((date - prev.date) / 86400000, 3, 14) : 7;
@@ -258,7 +305,7 @@ class Model {
       `${Math.round(restH)} vs ${Math.round(restA)} days`
     );
 
-    // 6. Box-score matchup factors: how each offence fares against the other's defence.
+    // 6. Box-score matchup factors: how each offense fares against the other's defense.
     const prof = BOX_SCALE ? this._shrunkProfiles() : null;
     if (prof && prof.has(homeId) && prof.has(awayId)) {
       const H = prof.get(homeId);
@@ -266,11 +313,12 @@ class Model {
       const S = BOX_SCALE;
       const w = WEIGHTS;
 
-      // Expected yards for each side = average of its offence and the opponent's defence.
+      // Expected yards for each side = average of its offense and the opponent's defense.
       const yH = (H.yardsOff + A.yardsDef) / 2;
       const yA = (A.yardsOff + H.yardsDef) / 2;
       add("yards", "Yards per game matchup", (yH - yA) * w.yards * S, `${Math.round(yH)} vs ${Math.round(yA)} expected yds`);
 
+      // Net efficiency compares yards gained per play with yards allowed per play.
       const netH = H.yppOff - H.yppDef;
       const netA = A.yppOff - A.yppDef;
       add("ypp", "Yards per play (net)", (netH - netA) * w.ypp * S, `${signed(netH)} vs ${signed(netA)} yds/play`);
@@ -318,7 +366,9 @@ class Model {
       add("injuries", "Injuries to starters", delta, g.injuries.detail || "No key starters out");
     }
 
+    // Convert a point spread back to the Elo logistic probability scale.
     const toProb = (sp) => 1 / (1 + 10 ** (-sp / (400 / ELO_PER_POINT)));
+    // Preserve the standalone model prediction for comparison with the blended result.
     const modelSpread = factors.reduce((s, f) => s + f.points, 0);
     const modelHome = toProb(modelSpread);
 
@@ -354,10 +404,13 @@ class Model {
     const defA = shrink(aSeason, (x) => x.pa);
     let total = clamp((offH + defA) / 2 + (offA + defH) / 2, 30, 62);
     if (g.odds?.total) total = (total + g.odds.total) / 2; // lean on the market's over/under too
+    // Split the estimated total into team scores using the predicted margin.
     let homePts = Math.round((total + spread) / 2);
     let awayPts = Math.round((total - spread) / 2);
+    // Break rounded score ties in favor of the predicted winner.
     if (homePts === awayPts) pHome >= 0.5 ? homePts++ : awayPts++;
 
+    // Confidence labels are fixed probability bands, not statistical confidence intervals.
     const winnerId = pHome >= 0.5 ? homeId : awayId;
     const pWin = Math.max(pHome, 1 - pHome);
     return {
@@ -387,11 +440,16 @@ class Model {
 
   // Backtest summary over games predicted before kickoff, grouped by season. Also compares
   // the model alone, the market favourite and the blended pick on games that have a line.
+  /**
+   * @param {Object[]} games - Historical games to evaluate against saved predictions.
+   * @returns {Object} Overall accuracy, seasonal results, and market comparisons.
+   */
   accuracy(games) {
     const bySeason = new Map();
     const cmp = { games: 0, model: 0, market: 0, blended: 0 };
     for (const g of games) {
       const p = this.pre.get(g.id);
+      // Exclude ties and games without a stored pre-game prediction.
       if (!p || g.homeScore === g.awayScore) continue;
       const actualWinner = g.homeScore > g.awayScore ? g.homeId : g.awayId;
       const s = bySeason.get(g.season) ?? { season: g.season, games: 0, correct: 0, homeWins: 0 };
@@ -399,6 +457,7 @@ class Model {
       if (p.winnerId === actualWinner) s.correct++;
       if (g.homeScore > g.awayScore) s.homeWins++;
       bySeason.set(g.season, s);
+      // Compare all three approaches on the same games with nonzero market spreads.
       if (p.market && p.market.spread !== 0) {
         cmp.games++;
         if (p.modelOnly.winnerId === actualWinner) cmp.model++;
@@ -423,9 +482,15 @@ class Model {
 }
 
 // Market win probability: de-vigged moneyline when both sides are posted, else from the spread.
+/**
+ * @param {Object} odds - Market odds with optional American moneylines.
+ * @param {number} mSpread - Spread from the home team perspective.
+ * @returns {number} Market-implied home win probability as a percentage.
+ */
 function marketHomeProb(odds, mSpread) {
   const imp = (ml) => (ml < 0 ? -ml / (-ml + 100) : 100 / (ml + 100));
   if (odds.homeML != null && odds.awayML != null) {
+    // Normalize both implied probabilities to remove the bookmaker margin.
     const h = imp(odds.homeML);
     const a = imp(odds.awayML);
     return round1((h / (h + a)) * 100);
@@ -433,9 +498,11 @@ function marketHomeProb(odds, mSpread) {
   return round1((1 / (1 + 10 ** (-mSpread / (400 / ELO_PER_POINT)))) * 100);
 }
 
+/** Format a rounded number with an explicit plus sign when positive. */
 function signed(x) {
   const v = round1(x);
   return v > 0 ? `+${v}` : `${v}`;
 }
 
+// Expose the model to the server and automated tests.
 module.exports = { Model };
